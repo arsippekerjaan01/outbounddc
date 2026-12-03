@@ -537,7 +537,7 @@
     import { getDatabase, ref, get, set, onValue } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-database.js";
 
     const DEFAULT_EMBEDDED_FIREBASE_CONFIG = {
-      apiKey: "AIzaSyD7B1WwYfuCVk5pheFj0sq8cqjhbNPyO6U",
+      apiKey: "AIzaSyD7B1WwYfuCVk5pheFjOsq8cqjhbNPyO6U",
       authDomain: "dispatchtokomama.firebaseapp.com",
       projectId: "dispatchtokomama",
       storageBucket: "dispatchtokomama.firebasestorage.app",
@@ -1683,9 +1683,11 @@
         return JSON.parse(candidate);
       } catch (_) {
         const normalized = candidate
-          .replace(/(\w+)\s*:/g, '"$1":')
+          .replace(/\/\/.*$/gm, "")
+          .replace(/\/\*[\s\S]*?\*\//g, "")
+          .replace(/([a-zA-Z0-9_]+)\s*:/g, '"$1":')
           .replace(/'/g, '"')
-          .replace(/,\s*}/g, "}");
+          .replace(/,\s*([}\]])/g, "$1");
         return JSON.parse(normalized);
       }
     }
@@ -1765,121 +1767,30 @@
         const fbApp = existingApp || initializeApp(settings.config, appName);
         const auth = getAuth(fbApp);
 
-        await signInAnonymously(auth);
-        await new Promise((resolve) => {
-          if (auth.currentUser) return resolve();
-          const unsub = onAuthStateChanged(auth, (u) => {
-            if (u) { unsub(); resolve(); }
+        let authSucceeded = false;
+        try {
+          await signInAnonymously(auth);
+          await new Promise((resolve) => {
+            if (auth.currentUser) return resolve();
+            const unsub = onAuthStateChanged(auth, (u) => {
+              if (u) { unsub(); resolve(); }
+            });
+            setTimeout(resolve, 2500);
           });
-          setTimeout(resolve, 2500);
-        });
+          authSucceeded = true;
+        } catch (authErr) {
+          const authCode = authErr?.code || "";
+          const authMsg = authErr?.message || String(authErr);
+          if (authCode === "auth/api-key-not-valid" || authMsg.includes("api-key-not-valid")) {
+            lastCloudError = "API Key ditolak oleh Firebase Auth (auth/api-key-not-valid). Salin ulang blok firebaseConfig langsung dari Firebase Console > Project settings > Your apps, atau aktifkan Anonymous Sign-in pada proyek yang sama.";
+          } else {
+            lastCloudError = `Auth: ${authMsg}`;
+          }
+          console.warn("Anonymous auth warning, trying direct DB access:", authErr);
+        }
 
         const db = getFirestore(fbApp);
-        const docRef = doc(db, "dispatch_rooms", settings.roomId);
-
-        let firestoreOk = false;
-        try {
-          const snap = await getDoc(docRef);
-          firestoreOk = true;
-          if (snap.exists() && snap.data()?.state) {
-            const incomingVer = snap.data()?.appVersion;
-            if (incomingVer && incomingVer !== APP_VERSION && !remoteVersionNotified) {
-              remoteVersionNotified = true;
-              showToast(`Versi baru (${incomingVer}) tersedia. Memuat ulang aplikasi...`, "info");
-              setTimeout(() => window.location.reload(true), 1200);
-              return;
-            }
-            isApplyingRemoteState = true;
-            appState = sanitizeState(snap.data().state);
-            localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(appState));
-            applyStateToInputs();
-            runAutoRouting();
-            isApplyingRemoteState = false;
-          } else {
-            await setDoc(docRef, { state: appState, appVersion: APP_VERSION, updatedAt: Date.now() }, { merge: true });
-          }
-
-          cloudBackendMode = "firestore";
-          setSyncBadge("live", `Live Sync (${settings.roomId})`);
-          updateSyncModalStatus();
-
-          const unsubSnap = onSnapshot(docRef, (docSnap) => {
-            if (!docSnap.exists() || !docSnap.data()?.state) return;
-            const incomingVer = docSnap.data()?.appVersion;
-            if (incomingVer && incomingVer !== APP_VERSION && !remoteVersionNotified) {
-              remoteVersionNotified = true;
-              showToast(`Versi baru (${incomingVer}) dirilis. Memperbarui halaman...`, "info");
-              setTimeout(() => window.location.reload(true), 1200);
-              return;
-            }
-            const incomingStr = JSON.stringify(docSnap.data().state);
-            const currentStr = JSON.stringify(appState);
-            if (incomingStr !== currentStr) {
-              isApplyingRemoteState = true;
-              appState = sanitizeState(docSnap.data().state);
-              localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(appState));
-              applyStateToInputs();
-              runAutoRouting();
-              isApplyingRemoteState = false;
-            }
-          }, (err) => {
-            console.warn("Firestore snapshot warning:", err);
-          });
-
-          window.pushStateToCloud = async (stateToPush) => {
-            if (isApplyingRemoteState) return;
-            try {
-              await setDoc(docRef, { state: stateToPush, appVersion: APP_VERSION, updatedAt: Date.now() }, { merge: true });
-            } catch (err) {
-              console.warn("Firestore push warning:", err);
-            }
-          };
-
-          cloudUnsubscribe = unsubSnap;
-          return;
-        } catch (fsErr) {
-          console.warn("Firestore unavailable, trying Realtime Database:", fsErr);
-          if (!firestoreOk) {
-            lastCloudError = `Firestore: ${fsErr.message || fsErr}`;
-          }
-        }
-
-        const databaseURL = settings.config.databaseURL || `https://${settings.config.projectId}-default-rtdb.asia-southeast1.firebasedatabase.app`;
-        const rtdb = getDatabase(fbApp, databaseURL);
-        const rtdbRef = ref(rtdb, `dispatch_rooms/${settings.roomId}`);
-
-        const rtSnap = await get(rtdbRef);
-        if (rtSnap.exists() && rtSnap.val()?.state) {
-          isApplyingRemoteState = true;
-          appState = sanitizeState(rtSnap.val().state);
-          localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(appState));
-          applyStateToInputs();
-          runAutoRouting();
-          isApplyingRemoteState = false;
-        } else {
-          await set(rtdbRef, { state: appState, updatedAt: Date.now() });
-        }
-
-        cloudBackendMode = "rtdb";
-        lastCloudError = "";
-        setSyncBadge("live", `Live Sync (${settings.roomId})`);
-        updateSyncModalStatus();
-
-        const unsubRtdb = onValue(rtdbRef, (snapshot) => {
-          const val = snapshot.val();
-          if (!val || !val.state) return;
-          const incomingStr = JSON.stringify(val.state);
-          const currentStr = JSON.stringify(appState);
-          if (incomingStr !== currentStr) {
-            isApplyingRemoteState = true;
-            appState = sanitizeState(val.state);
-            localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(appState));
-            applyStateToInputs();
-            runAutoRouting();
-            isApplyingRemoteState = false;
-          }
-        });
-
+// ... existing code ... -->
         window.pushStateToCloud = async (stateToPush) => {
           if (isApplyingRemoteState) return;
           try {
@@ -1895,143 +1806,12 @@
         const errMsg = err?.message || String(err);
         cloudBackendMode = "none";
         if (errCode === "auth/api-key-not-valid" || errMsg.includes("api-key-not-valid")) {
-          lastCloudError = "API Key Firebase tidak valid atau belum cocok dengan proyek aktif. Periksa kembali nilai apiKey pada Firebase Web Config di modal ini.";
-        } else {
+          lastCloudError = "API Key Firebase tidak valid atau belum cocok dengan proyek aktif. Salin ulang firebaseConfig dari Firebase Console > Project settings > Your apps lalu tempel ke kolom di bawah.";
+        } else if (!lastCloudError) {
           lastCloudError = errMsg;
         }
         setSyncBadge("local", "Mode Lokal");
         updateSyncModalStatus();
       }
     }
-
-    function buildTeamShareLink(roomId, configObj) {
-      const baseUrl = `${window.location.origin}${window.location.pathname}`;
-      const params = new URLSearchParams();
-      params.set("room", roomId);
-      if (configObj) {
-        params.set("fb", btoa(JSON.stringify(configObj)));
-      }
-      return `${baseUrl}?${params.toString()}`;
-    }
-
-    function openTeamSyncModal() {
-      const settings = getSavedCloudSettings();
-      document.getElementById("sync-room-id").value = settings.roomId || "dc-tangerang-utama";
-      const cfgToShow = settings.config || DEFAULT_EMBEDDED_FIREBASE_CONFIG;
-      document.getElementById("sync-firebase-config").value = JSON.stringify(cfgToShow, null, 2);
-
-      const linkBox = document.getElementById("sync-share-link-box");
-      const linkInput = document.getElementById("sync-share-link-input");
-      if (!settings.disabled && cfgToShow) {
-        linkInput.value = buildTeamShareLink(settings.roomId || "dc-tangerang-utama", cfgToShow);
-        linkBox.classList.remove("hidden");
-      } else {
-        linkBox.classList.add("hidden");
-      }
-
-      updateSyncModalStatus();
-      document.getElementById("team-sync-modal").classList.remove("hidden");
-      document.getElementById("team-sync-modal").classList.add("flex");
-      if (window.lucide) window.lucide.createIcons();
-    }
-
-    function closeTeamSyncModal() {
-      document.getElementById("team-sync-modal").classList.add("hidden");
-      document.getElementById("team-sync-modal").classList.remove("flex");
-    }
-
-    async function saveAndConnectCloudSync() {
-      const roomId = (document.getElementById("sync-room-id").value || "dc-tangerang-utama").trim() || "dc-tangerang-utama";
-      const rawCfg = document.getElementById("sync-firebase-config").value;
-      let parsedCfg = null;
-      try {
-        parsedCfg = parseFirebaseConfigInput(rawCfg);
-      } catch (_) {
-        showToast("Format Firebase Config tidak valid. Periksa kembali tanda kurung/koma.", "error");
-        return;
-      }
-
-      if (!parsedCfg || !parsedCfg.apiKey || !parsedCfg.projectId) {
-        showToast("Firebase Config harus memiliki apiKey dan projectId.", "error");
-        return;
-      }
-
-      localStorage.setItem(CLOUD_CONFIG_STORAGE_KEY, JSON.stringify({ disabled: false, roomId, config: parsedCfg }));
-      const shareUrl = buildTeamShareLink(roomId, parsedCfg);
-      document.getElementById("sync-share-link-input").value = shareUrl;
-      document.getElementById("sync-share-link-box").classList.remove("hidden");
-
-      await initFirebaseSync();
-      showToast("Pengaturan Live Sync disimpan. Link tim siap dibagikan!", "success");
-    }
-
-    function disableCloudSync() {
-      const settings = getSavedCloudSettings();
-      localStorage.setItem(CLOUD_CONFIG_STORAGE_KEY, JSON.stringify({
-        disabled: true,
-        roomId: settings.roomId || "dc-tangerang-utama",
-        config: settings.config || DEFAULT_EMBEDDED_FIREBASE_CONFIG
-      }));
-      window.pushStateToCloud = null;
-      if (cloudUnsubscribe) {
-        try { cloudUnsubscribe(); } catch (_) {}
-        cloudUnsubscribe = null;
-      }
-      cloudBackendMode = "none";
-      setSyncBadge("local", "Mode Lokal");
-      updateSyncModalStatus();
-      document.getElementById("sync-share-link-box").classList.add("hidden");
-      showToast("Beralih ke Mode Lokal.", "info");
-    }
-
-    function copyTeamShareLink() {
-      const input = document.getElementById("sync-share-link-input");
-      input.select();
-      input.setSelectionRange(0, 99999);
-      try {
-        document.execCommand("copy");
-        showToast("Link undangan tim berhasil disalin!", "success");
-      } catch (_) {
-        showToast("Silakan salin link secara manual dari kotak teks.", "warn");
-      }
-    }
-
-    window.saveStateToStorage = saveStateToStorage;
-    window.runAutoRouting = runAutoRouting;
-    window.switchTab = switchTab;
-    window.setRoutingViewMode = setRoutingViewMode;
-    window.renderRoutingView = renderRoutingView;
-    window.setTripStage = setTripStage;
-    window.toggleTripDone = toggleTripDone;
-    window.renderOrdersTable = renderOrdersTable;
-    window.updateOrderField = updateOrderField;
-    window.deleteStoreOrder = deleteStoreOrder;
-    window.openAddOrderModal = openAddOrderModal;
-    window.closeAddOrderModal = closeAddOrderModal;
-    window.confirmAddOrder = confirmAddOrder;
-    window.renderMasterTokoTable = renderMasterTokoTable;
-    window.toggleStoreVehicleAllowed = toggleStoreVehicleAllowed;
-    window.updateDriverField = updateDriverField;
-    window.addNewDriver = addNewDriver;
-    window.deleteDriver = deleteDriver;
-    window.handleExcelUpload = handleExcelUpload;
-    window.exportRoutingExcel = exportRoutingExcel;
-    window.resetDefaultData = resetDefaultData;
-    window.openTeamSyncModal = openTeamSyncModal;
-    window.closeTeamSyncModal = closeTeamSyncModal;
-    window.saveAndConnectCloudSync = saveAndConnectCloudSync;
-    window.disableCloudSync = disableCloudSync;
-    window.copyTeamShareLink = copyTeamShareLink;
-
-    window.addEventListener("DOMContentLoaded", () => {
-      try {
-        const saved = JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEY) || "null");
-        if (saved) appState = sanitizeState(saved);
-      } catch (_) {}
-      applyStateToInputs();
-      runAutoRouting();
-      initFirebaseSync();
-    });
-  </script>
-</body>
-</html>
+// ... existing code ... -->
